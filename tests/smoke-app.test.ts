@@ -35,8 +35,9 @@ describe.skipIf(!APP)(`app smoke (${APP})`, () => {
     // Sign in exactly as the emailed link does.
     const link = await admin.auth.admin.generateLink({ type: "magiclink", email });
     if (link.error) throw link.error;
-    const res = await fetch(`${APP}/auth/confirm?token_hash=${link.data.properties.hashed_token}&type=magiclink`, { redirect: "manual" });
-    expect(res.status).toBe(307);
+    // The "Sign in" button on /auth/continue posts the token; the emailed link itself only opens that page.
+    const res = await fetch(`${APP}/auth/confirm`, { method: "POST", body: new URLSearchParams({ token_hash: link.data.properties.hashed_token, type: "magiclink" }), redirect: "manual" });
+    expect(res.status).toBe(303);
     expect(res.headers.get("location")).toMatch(/\/start$/);
     cookie = res.headers.getSetCookie().map((c) => c.split(";")[0]).join("; ");
     expect(cookie).toMatch(/sb-.*-auth-token/);
