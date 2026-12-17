@@ -45,11 +45,20 @@ function makeSub(mail: string, over: Partial<Sub> = {}, ours = true): Sub {
   return sub;
 }
 
+// Loop's rate limit: path -> how many more requests answer 429 before it serves normally.
+const throttled = new Map<string, number>();
+const historyPath = (sub: Sub) => `/admin/2026-04/subscription/${sub.id}/order/history`;
+
 const realFetch = globalThis.fetch;
 vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
   if (url.hostname !== "api.loopsubscriptions.com") return realFetch(input, init);
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+  const left = throttled.get(url.pathname) ?? 0;
+  if (left > 0) {
+    throttled.set(url.pathname, left - 1);
+    return new Response(JSON.stringify({ success: false, message: "Too many requests" }), { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
+  }
   const m = url.pathname.match(/^\/admin\/2026-04\/subscription(?:\/(\d+)(\/order\/history)?)?$/);
   if (!m) return json(404, { success: false, message: "no route" });
   if (!m[1]) return json(200, { success: true, data: [...loop.values()].map((v) => v.sub), pageInfo: { hasNextPage: false, nextCursor: null } });
@@ -214,6 +223,39 @@ describe("Loop webhook", () => {
     expect(await row(mail)).toMatchObject({ status: "trial", contract_id: String(live.id) });
   });
 
+  it("a renewal Loop has counted but not yet shown is retried (503), never saved as still free", async () => {
+    const mail = email("early");
+    const sub = makeSub(mail);
+    await send("subscription/created", sub);
+    const before = await row(mail);
+    expect(before).toMatchObject({ status: "trial", paid_through: null });
+
+    // 16 Dec: order/processed arrives, Loop already counts 2 orders, but the history still shows only the checkout.
+    setLoop(sub, { completedOrdersCount: 2, nextBillingDateEpoch: Date.parse("2027-01-13T10:00:00.000Z") / 1000 });
+    const early = await send("order/processed", sub);
+    expect(early.status).toBe(503);
+    expect(await row(mail)).toEqual(before); // nothing written: no fake new free month
+
+    // Loop's retry an hour later: the renewal is in the history now.
+    setLoop(sub, {}, [freeFirst("2026-11-14T10:00:00.000Z"), renewal("2026-12-14T10:00:00.000Z")]);
+    const retried = await send("order/processed", sub);
+    expect(retried.status).toBe(200);
+    const r = await row(mail);
+    expect(r).toMatchObject({ status: "active" });
+    expect(new Date(r!.paid_through).toISOString()).toBe("2027-01-13T10:00:00.000Z");
+  });
+
+  it("rides out Loop's rate limit (429) instead of failing the read", async () => {
+    const mail = email("throttle");
+    const sub = makeSub(mail, { completedOrdersCount: 2 });
+    setLoop(sub, {}, [freeFirst("2026-11-14T10:00:00.000Z"), renewal("2026-12-14T10:00:00.000Z")]);
+    throttled.set(historyPath(sub), 2);
+    const res = await send("order/processed", sub);
+    expect(res.status).toBe(200);
+    expect(throttled.get(historyPath(sub))).toBe(0);
+    expect((await row(mail))!.status).toBe("active");
+  }, 20_000);
+
   it("a subscription Loop can't find yet is retried (503), not dropped", async () => {
     const sub = makeSub(email("missing"));
     const raw = webhookBody("subscription/created", sub);
@@ -262,4 +304,20 @@ describe("nightly reconcile", () => {
     expect(second.outcomes.updated ?? 0).toBe(0);
     expect(second.outcomes.inserted ?? 0).toBe(0);
   });
+
+  it("corrects a paid renewal that was saved as still free, even when Loop rate-limits the history read", async () => {
+    const mail = email("missed");
+    const sub = makeSub(mail);
+    await send("subscription/created", sub);
+    // 16-17 Dec: the member paid, but the row still says free month with a new end date.
+    await admin.from("members").update({ status: "trial", trial_ends_at: "2027-01-13T10:00:00Z", paid_through: null }).eq("email", mail);
+    setLoop(sub, { completedOrdersCount: 2 }, [freeFirst("2026-11-14T10:00:00.000Z"), renewal("2026-12-14T10:00:00.000Z")]);
+    throttled.set(historyPath(sub), 1);
+
+    for (const id of [...loop.keys()]) if (id !== String(sub.id)) loop.delete(id);
+    await cron(`Bearer ${process.env.CRON_SECRET}`); // answers 500 here: real members' contracts 404 in the stub and count as errors
+    const r = await row(mail);
+    expect(r).toMatchObject({ status: "active" });
+    expect(new Date(r!.paid_through).toISOString()).toBe("2027-01-13T10:00:00.000Z");
+  }, 20_000);
 });

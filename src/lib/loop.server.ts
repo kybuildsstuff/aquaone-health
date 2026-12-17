@@ -20,8 +20,20 @@ export class LoopApiError extends Error {
   }
 }
 
+// Loop answers 429 when we read too fast (the nightly run hit it on 17 Dec and skipped every
+// renewal it couldn't read). Wait and try again: Retry-After if Loop sends it, else 1s, 2s, 4s, 8s.
+export const LOOP_429_TRIES = 5;
+async function loopFetch(path: string): Promise<Response> {
+  for (let attempt = 1; ; attempt++) {
+    const res = await fetch(LOOP_API + path, { headers: { "X-Loop-Token": env("LOOP_API_KEY") }, cache: "no-store" });
+    if (res.status !== 429 || attempt >= LOOP_429_TRIES) return res;
+    const after = Number(res.headers.get("retry-after"));
+    await sleep(Number.isFinite(after) && after > 0 ? Math.min(after, 30) * 1000 : 1000 * 2 ** (attempt - 1));
+  }
+}
+
 async function loopGet<T>(path: string): Promise<{ data: T; pageInfo?: { hasNextPage?: boolean; nextCursor?: string | null } | null }> {
-  const res = await fetch(LOOP_API + path, { headers: { "X-Loop-Token": env("LOOP_API_KEY") }, cache: "no-store" });
+  const res = await loopFetch(path);
   const body = (await res.json().catch(() => null)) as { success?: boolean; data?: T; message?: string; pageInfo?: never } | null;
   if (!res.ok || !body || body.success === false) {
     throw new LoopApiError(res.status, `loop GET ${path.split("?")[0]} ${res.status} ${body?.message ?? ""}`.trim());
@@ -218,6 +230,13 @@ export async function syncSubscription(id: string, now = new Date(), known?: Loo
   }
   const derived = deriveMember(sub, await fetchOrderHistory(String(sub.id)));
   if (!derived.ok) return { ok: false, reason: derived.reason, retry: false };
+  // Loop sends order/processed a moment before the renewal shows as processed in the order
+  // history (16-17 Dec: 70 paid renewals were saved as still free). Loop counts the checkout
+  // order as 1, so 2+ completed orders with no renewal on record means "not there yet":
+  // write nothing and let Loop retry the webhook (503), rather than save a paid member as free.
+  if (derived.member.status === "trial" && (sub.completedOrdersCount ?? 0) >= 2) {
+    return { ok: false, reason: "renewal_not_recorded_yet", retry: true };
+  }
   return { ok: true, outcome: await applyMember(derived.member, now), member: derived.member };
 }
 
@@ -239,7 +258,7 @@ export async function reconcileAll(now = new Date()): Promise<ReconcileSummary> 
   const best = new Map<string, { m: DerivedMember; created: number }>();
   // Order histories are read a few at a time (and skipped for members still in their free month),
   // so the run finishes inside the function's time limit at Black Friday volume.
-  const histories = await mapLimit(ours, 4, async (sub) => {
+  const histories = await mapLimit(ours, 2, async (sub) => {
     try {
       return { sub, orders: await ordersForBatch(sub) };
     } catch (e) {
@@ -254,6 +273,11 @@ export async function reconcileAll(now = new Date()): Promise<ReconcileSummary> 
       if (!d.ok) {
         summary.errors++;
         console.error("loop_reconcile_failed", d.reason, String(sub.id));
+        continue;
+      }
+      if (d.member.status === "trial" && (sub.completedOrdersCount ?? 0) >= 2) {
+        summary.errors++; // a renewal Loop counts but hasn't shown yet: leave the row for the next run
+        console.error("loop_reconcile_failed renewal_not_recorded_yet", String(sub.id));
         continue;
       }
       const created = new Date(sub.createdAt).getTime();
